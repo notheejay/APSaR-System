@@ -1,0 +1,841 @@
+Kiosk Main Application
+import tkinter as tk
+from tkinter import font as tkfont
+import tkintermapview
+import os
+import requests
+import qrcode
+import subprocess
+import datetime
+from PIL import Image, ImageTk
+from geopy.distance import geodesic
+
+class RouteOptimizerKiosk:
+    def __init__(self, root):
+        self.root = root
+        
+        # --- WINDOW SETUP ---
+        self.root.attributes('-fullscreen', True)
+        self.root.configure(bg='#f5f5f5')
+
+        # Data Storage
+        self.stops = [] 
+        self.path_objects = []
+        self.last_coords = (0.0, 0.0)
+        self.marker_me = None
+        self.optimized_list = [] 
+        self.validated_stops = set() 
+        
+        # Printer data storage
+        self.matched_index = None
+
+        # --- 1. HEADER BAR ---
+        self.header = tk.Frame(self.root, bg='#1a1a1a', height=60)
+        self.header.pack(side="top", fill="x")
+        self.header.pack_propagate(False)
+
+        tk.Label(self.header, text="KIOSK AUTOMATED SYSTEM", 
+                 fg="#ffffff", bg="#1a1a1a", font=("Helvetica", 16, "bold")).pack(side="left", padx=25)
+
+        tk.Button(self.header, text="X", fg="white", bg="#ff4444", 
+                  font=("Helvetica", 10, "bold"), bd=0, width=1, 
+                  command=self.root.destroy).pack(side="right", padx=8, pady=10)
+
+        # --- MAIN CONTENT ---
+        self.main_container = tk.Frame(self.root, bg="#f5f5f5")
+        self.main_container.pack(fill="both", expand=True)
+        self.main_container.grid_columnconfigure(0, weight=0, minsize=380)
+        self.main_container.grid_columnconfigure(1, weight=1)
+        self.main_container.grid_rowconfigure(0, weight=1)
+
+        # --- 2. SIDEBAR ---
+        self.sidebar = tk.Frame(self.main_container, bg='#ffffff', padx=25, 
+                                highlightthickness=1, highlightbackground="#e0e0e0")
+        self.sidebar.grid(row=0, column=0, sticky="nsew")
+        self.sidebar.rowconfigure(1, weight=10) 
+        self.sidebar.rowconfigure(4, weight=2)  
+
+        tk.Label(self.sidebar, text="DELIVERY SEQUENCE", fg="#666666", bg="#ffffff", 
+                 font=("Helvetica", 10, "bold")).grid(row=0, column=0, sticky="w", pady=(30, 5))
+        
+        self.location_listbox = tk.Listbox(self.sidebar, bg="#f9f9f9", fg="#333333", 
+                                           font=("Consolas", 11), borderwidth=0, 
+                                           highlightthickness=1, highlightbackground="#dddddd")
+        self.location_listbox.grid(row=1, column=0, sticky="nsew")
+        
+        input_subframe = tk.Frame(self.sidebar, bg="#ffffff")
+        input_subframe.grid(row=2, column=0, sticky="ew", pady=(10, 10))
+        self.dest_input = tk.Entry(input_subframe, bg="#ffffff", font=("Helvetica", 18), 
+                                   highlightthickness=1, highlightbackground="#cccccc")
+        self.dest_input.pack(fill="x", ipady=5)
+        self.dest_input.bind("<Return>", lambda e: self.add_stop())
+
+        self.btn_container = tk.Frame(self.sidebar, bg="#ffffff")
+        self.btn_container.grid(row=4, column=0, sticky="ew", pady=(0, 30))
+        
+        tk.Button(self.btn_container, text="SORT & OPTIMIZE", bg="#27ae60", fg="white", 
+                  font=("Helvetica", 13, "bold"), bd=0, height=2, command=self.optimize_route).pack(fill="x", pady=2)
+
+        tk.Button(self.btn_container, text="CONFIRM PARCEL", bg="#2980b9", fg="white", 
+                  font=("Helvetica", 13, "bold"), bd=0, height=2, command=self.open_confirm_modal).pack(fill="x", pady=2)
+        
+        tk.Button(self.btn_container, text="RESET ALL", bg="#eeeeee", fg="#c0392b", 
+                  font=("Helvetica", 13, "bold"), bd=0, height=2, command=self.sync_gps_and_reset).pack(fill="x", pady=2)
+
+        # --- 3. MAP AREA ---
+        self.map_frame = tk.Frame(self.main_container, bg="black")
+        self.map_frame.grid(row=0, column=1, sticky="nsew")
+        self.map_widget = tkintermapview.TkinterMapView(self.map_frame, corner_radius=0)
+        self.map_widget.pack(fill="both", expand=True)
+        self.map_widget.set_tile_server("https://mt0.google.com/vt/lyrs=m&hl=en&x={x}&y={y}&z={z}")
+
+        # --- 4. MASTER QR ---
+        self.qr_box = tk.Frame(self.map_frame, bg="white", padx=10, pady=10, highlightbackground="#1a1a1a", highlightthickness=2)
+        self.qr_img_label = tk.Label(self.qr_box, bg="white")
+        self.qr_img_label.pack()
+        
+        self.generate_qr("READY")
+        self.sync_gps_and_reset(
+    # --- PRINT EXECUTION ---
+    def execute_print(self):
+        if self.matched_index is None:
+            self.status_label.config(text="SCAN FIRST", fg="#ff4444")
+            return
+
+        ports = ["/dev/usb/lp0", "/dev/usb/lp1", "/dev/usb/lp2", "/dev/usb/lp3"]
+        target_port = next((p for p in ports if os.path.exists(p)), None)
+        if not target_port:
+            self.status_label.config(text="PRINTER OFFLINE", fg="#ff4444")
+            return
+
+        try:
+            subprocess.run(['sudo', 'chmod', '777', target_port], check=True)
+        except: 
+            pass
+
+        display_num = f"{self.matched_index:02}"
+        stop_data = self.optimized_list[self.matched_index - 1]
+        coords = f"{stop_data['raw_lat']},{stop_data['raw_lon']}"
+        timestamp = datetime.datetime.now().strftime("%H:%M %m/%d")
+
+        commands = [
+            "SIZE 100 mm, 150 mm", "DIRECTION 1", "CLS", "BOX 15,10,750,1150,8",
+            'TEXT 50,40,"3",0,1,1,2,"KIOSK SYSTEM"',
+            f'TEXT 50,80,"2",0,1,1,2,"TIME: {timestamp}"',
+            "BAR 60,110,520,3",
+            f'TEXT 290,200,"0",0,140,140,2,"{display_num}"',
+            'TEXT 300,420,"3",0,1,1,2,"STOP SEQUENCE"',
+            f'BARCODE 180,480,"128",60,1,0,2,4,2,"{coords}"',
+            f'QRCODE 270,600,M,10,A,0,M2,S3,"{coords}"',
+            'TEXT 100,900,"1",0,2,2,2,"Route Optimizer System"',
+            "PRINT 1", "END"
+        ]
+        full_payload = "\n".join(commands) + "\n"
+        try:
+            with open(target_port, "wb") as f:
+                f.write(full_payload.encode('utf-8'))
+            self.status_label.config(text=f"SUCCESS: STOP {display_num}", fg="#2e7d32")
+        except Exception as e:
+            self.status_label.config(text="PRINT ERROR", fg="#ff4444")
+
+    # --- NEW COMPACT MODAL DESIGN ---
+    def open_confirm_modal(self):
+        self.matched_index = None 
+        self.validated_stops = set() 
+        
+        self.modal = tk.Toplevel(self.root)
+        self.modal.title("Verification")
+        self.modal.geometry("550x500")
+        self.modal.configure(bg="#ffffff")
+        self.modal.attributes('-topmost', True) 
+        self.modal.transient(self.root)          
+        self.modal.grab_set()                   
+        
+        x = (self.root.winfo_screenwidth() // 2) - 275
+        y = (self.root.winfo_screenheight() // 2) - 250
+        self.modal.geometry(f"+{x}+{y}")
+
+        top_frame = tk.Frame(self.modal, bg="#ffffff", pady=10)
+        top_frame.pack(fill="x")
+
+        tk.Label(top_frame, text="SCAN PARCEL NOW", font=("Helvetica", 14, "bold"), bg="white", fg="#1a1a1a").pack()
+        
+        self.confirm_entry = tk.Entry(top_frame, bg="#f1f3f5", fg="#2c3e50", font=("Helvetica", 20), 
+                                      relief="flat", justify='center', highlightthickness=1, highlightbackground="#dee2e6")
+        self.confirm_entry.pack(fill="x", padx=60, ipady=10, pady=10)
+        self.confirm_entry.focus_set()
+        self.confirm_entry.bind("<Return>", self.check_parcel)
+
+        self.status_label = tk.Label(top_frame, text="Waiting for scan...", font=("Helvetica", 11, "bold"), bg="white", fg="#95a5a6")
+        self.status_label.pack()
+
+        log_frame = tk.Frame(self.modal, bg="#ffffff", padx=40)
+        log_frame.pack(fill="both", expand=True)
+
+        tk.Label(log_frame, text="VERIFIED STOPS", font=("Helvetica", 8, "bold"), bg="white", fg="#666666").pack(anchor="w")
+        
+        inner_log = tk.Frame(log_frame)
+        inner_log.pack(fill="both", expand=True)
+
+        scrollbar = tk.Scrollbar(inner_log)
+        scrollbar.pack(side="right", fill="y")
+
+        self.scan_listbox = tk.Listbox(inner_log, bg="#f8f9fa", font=("Consolas", 10), 
+                                       height=4, borderwidth=1, relief="solid", 
+                                       yscrollcommand=scrollbar.set)
+        self.scan_listbox.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=self.scan_listbox.yview)
+
+        btn_frame = tk.Frame(self.modal, bg="#f8f9fa", pady=20)
+        btn_frame.pack(side="bottom", fill="x")
+
+        tk.Button(btn_frame, text="PRINT LABEL", bg="#27ae60", fg="white", font=("Helvetica", 12, "bold"), 
+                  width=15, height=2, bd=0, command=self.execute_print).pack(side="left", padx=40)
+
+        tk.Button(btn_frame, text="CLOSE", bg="#ff4444", fg="white", font=("Helvetica", 12, "bold"), 
+                  width=10, height=2, bd=0, command=self.modal.destroy).pack(side="right", padx=40)
+
+    def check_parcel(self, event):
+        scanned_val = self.confirm_entry.get().strip()
+        self.confirm_entry.delete(0, tk.END)
+        try:
+            s_lat_str, s_lon_str = [s.strip() for s in scanned_val.split(",")]
+            found = False
+            for index, item in enumerate(self.optimized_list, start=1):
+                if item["raw_lat"] == s_lat_str and item["raw_lon"] == s_lon_str:
+                    self.matched_index = index
+                    self.validated_stops.add(index)
+                    self.status_label.config(text=f"STOP {index} VALIDATED", fg="#2ecc71")
+                    self.update_modal_listbox()
+                    found = True
+                    break
+            if not found:
+                self.status_label.config(text="UNRECOGNIZED COORDINATES", fg="#e74c3c")
+        except:
+            self.status_label.config(text="BAD SCAN DATA", fg="#e67e22")
+
+    def update_modal_listbox(self):
+        self.scan_listbox.delete(0, tk.END)
+        sorted_indices = sorted(list(self.validated_stops))
+        for idx in sorted_indices:
+            stop_info = self.optimized_list[idx-1]
+            self.scan_listbox.insert(tk.END, f"OK - STOP {idx:02}: {stop_info['raw_lat']}, {stop_info['raw_lon']}")
+        self.scan_listbox.see(tk.END)
+
+    # --- MAP & OPTIMIZATION ---
+    def add_stop(self):
+        val = self.dest_input.get().strip()
+        if not val: 
+            return
+        try:
+            lat_str, lon_str = [s.strip() for s in val.split(",")]
+            lat, lon = float(lat_str), float(lon_str)
+            for existing_stop in self.stops:
+                if existing_stop["raw_lat"] == lat_str and existing_stop["raw_lon"] == lon_str:
+                    self.dest_input.delete(0, tk.END)
+                    return
+            m = self.map_widget.set_marker(lat, lon, text="?", marker_color_circle="#2ecc71", text_color="#e74c3c")
+            self.stops.append({"coords": (lat, lon), "raw_lat": lat_str, "raw_lon": lon_str, "marker": m})
+            self.location_listbox.insert(tk.END, f"ADD: {lat_str}, {lon_str}")
+        except: 
+            pass
+        self.dest_input.delete(0, tk.END)
+
+    def optimize_route(self):
+        if not self.stops or self.last_coords == (0.0, 0.0): 
+            return
+        unvisited = list(self.stops)
+        self.optimized_list = [] 
+        current_pos = self.last_coords
+        while unvisited:
+            closest_item = min(unvisited, key=lambda s: geodesic(current_pos, s["coords"]).meters)
+            self.optimized_list.append(closest_item)
+            unvisited.remove(closest_item)
+            current_pos = closest_item["coords"]
+
+        self.location_listbox.delete(0, tk.END)
+        qr_payload_parts = []
+        for index, item in enumerate(self.optimized_list, start=1):
+            item["marker"].delete()
+            item["marker"] = self.map_widget.set_marker(
+                item["coords"][0], item["coords"][1], text=str(index),
+                text_color="#e74c3c", font=("Helvetica", 14, "bold"),
+                marker_color_circle="#2ecc71", marker_color_outside="#1a1a1a"
+            )
+            self.location_listbox.insert(tk.END, f"{index}. STOP: {item['raw_lat']}, {item['raw_lon']}")
+            qr_payload_parts.append(f"{item['raw_lat']},{item['raw_lon']}")
+        
+        self.generate_qr("|".join(qr_payload_parts))
+        self.qr_box.place(relx=0.98, rely=0.02, anchor="ne")
+
+        for p in self.path_objects: 
+            p.delete()
+        self.path_objects = []
+        coords_str = f"{self.last_coords[1]},{self.last_coords[0]}"
+        for item in self.optimized_list: 
+            coords_str += f";{item['coords'][1]},{item['coords'][0]}"
+        try:
+            resp = requests.get(f"http://router.project-osrm.org/route/v1/driving/{coords_str}?overview=full&geometries=geojson", timeout=5).json()
+            if 'routes' in resp:
+                road_path = [(c[1], c[0]) for c in resp['routes'][0]['geometry']['coordinates']]
+                self.path_objects.append(self.map_widget.set_path(road_path, color="#2980b9", width=5))
+                lats, lons = [c[0] for c in road_path], [c[1] for c in road_path]
+                self.map_widget.fit_bounding_box((max(lats), min(lons)), (min(lats), max(lons)))
+        except: 
+            pass
+
+    def generate_qr(self, data):
+        qr = qrcode.QRCode(version=1, box_size=4, border=2)
+        qr.add_data(data)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white").convert('RGB').resize((180, 180))
+        self.photo = ImageTk.PhotoImage(img)
+        self.qr_img_label.config(image=self.photo)
+
+    def sync_gps_and_reset(self):
+        for p in self.path_objects: 
+            p.delete()
+        for s in self.stops: 
+            s["marker"].delete()
+        if self.marker_me: 
+            self.marker_me.delete()
+        self.stops, self.optimized_list = [], []
+        self.location_listbox.delete(0, tk.END)
+        self.qr_box.place_forget()
+        self.generate_qr("RESET")
+        file_path = "/home/[USERNAME]/Desktop/kiosk/location.txt"
+        if os.path.exists(file_path):
+            try:
+                with open(file_path, "r") as f:
+                    lat, lon = map(float, f.read().strip().split(","))
+                    self.last_coords = (lat, lon)
+                    self.marker_me = self.map_widget.set_marker(lat, lon, text="HUB", marker_color_circle="#3498db")
+                    self.map_widget.set_position(lat, lon)
+                    self.map_widget.set_zoom(15)
+            except: 
+                pass
+        self.dest_input.focus_set()
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = RouteOptimizerKiosk(root)
+    root.mainloop()
+
+
+GPS Logger
+import gpsd
+import time
+
+# Connect to the local gpsd service
+try:
+    gpsd.connect()
+    print("GPS Logger connected to system daemon. Writing to location.txt...")
+except Exception as e:
+    print(f"Error: Ensure gpsd is running (sudo systemctl start gpsd). {e}")
+    exit()
+
+while True:
+    try:
+        # The correct method for gpsd-py3 is get_current()
+        packet = gpsd.get_current()
+        
+        # Mode 2 = 2D fix, Mode 3 = 3D fix
+        if packet.mode >= 2:
+            lat = packet.lat
+            lon = packet.lon
+            
+            # Save to text file
+            with open("location.txt", "w") as f:
+                f.write(f"{lat},{lon}")
+            
+            print(f"Position Saved: {lat}, {lon}")
+        else:
+            print("Searching... (Waiting for Satellite Lock)")
+            
+    except Exception as e:
+        print(f"Logging error: {e}")
+
+    time.sleep(10) # Update every 10 seconds
+
+
+Login Code
+<?php
+session_start();
+
+$servername = "localhost";
+$username = "your_database_username";
+$password = "your_database_password";
+$dbname = "your_database_name";
+
+if ($_SERVER["REQUEST_METHOD"] == "POST") {
+    $id_num = $_POST['id_number'];
+
+    $stmt = $conn->prepare("SELECT Name, acct_Level, ID_Number FROM accttb WHERE ID_Number = ? LIMIT 1");
+    $stmt->bind_param("s", $id_num);
+    $stmt->execute();
+    $result = $stmt->get_result();
+
+    if ($result->num_rows > 0) {
+        $user = $result->fetch_assoc();
+        $_SESSION['user_name'] = $user['Name'];
+        $_SESSION['role'] = $user['acct_Level'];
+        $_SESSION['id_number'] = $user['ID_Number'];
+
+        if ($user['acct_Level'] == 'Admin') {
+            header("Location: admin_dashboard.php");
+            exit();
+        } else {
+            header("Location: rider_dashboard.php");
+            exit();
+        }
+    } else {
+        $message = "ID NOT RECOGNIZED. PLEASE TRY AGAIN.";
+    }
+    $stmt->close();
+}
+?>
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Route Optimization Access</title>
+    <script src="https://unpkg.com/html5-qrcode"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;700;900&family=JetBrains+Mono&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --primary: #3b82f6;
+            --bg-dark: #0a0c10;
+            --card-bg: #161b22;
+            --text-gray: #8b949e;
+            --input-bg: #0d1117;
+            --border: #30363d;
+        }
+
+        * { box-sizing: border-box; }
+        
+        body { 
+            background: var(--bg-dark);
+            height: 100vh;
+            margin: 0;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-family: 'Inter', sans-serif;
+            color: #fff;
+        }
+
+        .kiosk-container {
+            width: 100%;
+            max-width: 480px;
+            padding: 20px;
+        }
+
+        .login-card {
+            background: var(--card-bg);
+            border: 1px solid var(--border);
+            border-radius: 24px;
+            padding: 40px;
+            text-align: center;
+            box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+        }
+
+        .logo-area { margin-bottom: 25px; }
+        .logo-area h2 { margin: 0; font-weight: 900; font-size: 1.5rem; letter-spacing: -1px; text-transform: uppercase; }
+        .logo-area span { font-size: 0.75rem; color: var(--primary); font-family: 'JetBrains Mono', monospace; font-weight: bold; }
+
+        #reader {
+            width: 100%;
+            border-radius: 16px !important;
+            overflow: hidden;
+            border: 2px solid var(--border) !important;
+            background: #000 !important;
+        }
+
+        .scanner-hint { margin: 20px 0; color: var(--text-gray); font-size: 0.85rem; }
+
+        .manual-entry { margin-top: 20px; padding-top: 25px; border-top: 1px solid var(--border); }
+        
+        input {
+            width: 100%;
+            background: var(--input-bg);
+            border: 1px solid var(--border);
+            padding: 18px;
+            border-radius: 12px;
+            color: #fff;
+            font-size: 1rem;
+            font-family: 'JetBrains Mono', monospace;
+            text-align: center;
+        }
+
+        input:focus { border-color: var(--primary); outline: none; }
+
+        button.btn-submit {
+            width: 100%;
+            background: var(--primary);
+            color: white;
+            border: none;
+            padding: 18px;
+            border-radius: 12px;
+            font-weight: 800;
+            font-size: 1rem;
+            margin-top: 15px;
+            cursor: pointer;
+        }
+
+        .error-msg {
+            background: rgba(248, 81, 73, 0.1);
+            color: #f85149;
+            padding: 12px;
+            border-radius: 8px;
+            font-size: 0.85rem;
+            margin-top: 20px;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="kiosk-container">
+        <div class="login-card">
+            <div class="logo-area">
+                <h2>ROUTE OPTIMIZATION</h2>
+                <span>AUTOMATED KIOSK SYSTEM</span>
+            </div>
+
+            <div id="reader"></div>
+            <p class="scanner-hint">Scan ID for instant authentication</p>
+
+            <div class="manual-entry">
+                <form id="loginForm" method="POST">
+                    <input type="password" id="id_number" name="id_number" 
+                           placeholder="Enter ID Manually" required autocomplete="off">
+                    <button type="submit" class="btn-submit">LOGIN ACCESS</button>
+                </form>
+            </div>
+
+            <?php if($message): ?>
+                <div class="error-msg"><?php echo $message; ?></div>
+            <?php endif; ?>
+        </div>
+    </div>
+
+    <script>
+        function onScanSuccess(decodedText, decodedResult) {
+            document.getElementById('id_number').value = decodedText;
+            document.getElementById('reader').style.borderColor = "#238636";
+            
+            setTimeout(() => {
+                document.getElementById('loginForm').submit();
+            }, 600);
+
+            html5QrcodeScanner.clear();
+        }
+
+        let html5QrcodeScanner = new Html5QrcodeScanner(
+            "reader", 
+            { 
+                fps: 25, 
+                qrbox: {width: 250, height: 250},
+                aspectRatio: 1.0,
+                rememberLastUsedCamera: true,
+                supportedScanTypes: [Html5QrcodeScanType.SCAN_TYPE_CAMERA]
+            }, false);
+            
+        html5QrcodeScanner.render(onScanSuccess);
+    </script>
+</body>
+</html>
+
+
+Rider Dashboard
+<?php 
+session_start(); 
+if(!isset($_SESSION['id_number'])) { header("Location: index.php"); exit(); }
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Rider Project - Live Road Tracking</title>
+    
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet-routing-machine@latest/dist/leaflet-routing-machine.css" />
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://unpkg.com/html5-qrcode"></script>
+    
+    <style>
+        :root { --accent: #0ea5e9; --success: #10b981; --danger: #ef4444; --warning: #f59e0b; --dark: #0f172a; }
+        body, html { margin: 0; padding: 0; height: 100%; width: 100%; font-family: 'Inter', sans-serif; overflow: hidden; }
+        #map { position: absolute; top: 0; bottom: 0; width: 100%; z-index: 1; }
+        
+        .leaflet-routing-container, .leaflet-routing-machine-container { display: none !important; }
+
+        .top-header {
+            position: fixed; top: 15px; left: 15px; right: 15px; z-index: 1001;
+            background: white; padding: 12px 18px; border-radius: 16px;
+            display: flex; align-items: center; justify-content: space-between;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.15);
+        }
+        
+        .dot { width: 12px; height: 12px; border-radius: 50%; background: #f59e0b; position: relative; }
+        .dot.active { background: var(--success); }
+        .dot.active::after { content: ''; position: absolute; width: 100%; height: 100%; background: var(--success); border-radius: 50%; animation: pulse 1.5s infinite; opacity: 0.6; }
+        @keyframes pulse { 0% { transform: scale(1); opacity: 0.6; } 100% { transform: scale(2.5); opacity: 0; } }
+
+        .status-panel {
+            position: fixed; top: 85px; left: 15px; z-index: 1001;
+            display: flex; flex-direction: column; gap: 5px;
+        }
+        .badge { padding: 4px 10px; border-radius: 6px; color: white; font-size: 10px; font-weight: 800; text-transform: uppercase; box-shadow: 0 2px 5px rgba(0,0,0,0.2); width: fit-content; border: 1px solid rgba(255,255,255,0.3); }
+        .bg-con { background: var(--danger); }
+        .bg-closed { background: #000; }
+        .bg-work { background: var(--warning); }
+
+        .recenter-btn {
+            position: fixed; bottom: 120px; right: 15px; z-index: 1001;
+            background: white; border: none; width: 50px; height: 50px;
+            border-radius: 50%; box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+            display: flex; align-items: center; justify-content: center;
+            color: var(--dark); cursor: pointer;
+        }
+
+        #drawer {
+            position: fixed; bottom: -100%; left: 0; right: 0; 
+            background: white; z-index: 2000; border-radius: 24px 24px 0 0;
+            transition: 0.4s ease; max-height: 70vh; padding: 20px; 
+            box-shadow: 0 -10px 40px rgba(0,0,0,0.2); overflow-y: auto;
+        }
+        .drawer-handle { width: 40px; height: 5px; background: #e2e8f0; border-radius: 10px; margin: 0 auto 15px; cursor: pointer; }
+        .parcel-item { display: flex; justify-content: space-between; align-items: center; padding: 12px; border-bottom: 1px solid #f1f5f9; }
+        .seq-badge { background: var(--dark); color: white; padding: 2px 6px; border-radius: 4px; font-size: 10px; width: fit-content; font-weight: bold; }
+
+        .sticky-footer { position: fixed; bottom: 0; left: 0; right: 0; height: 90px; background: white; z-index: 1001; border-top: 1px solid #f1f5f9; display: flex; align-items: center; justify-content: center; }
+        .btn-scan { width: 90%; background: var(--dark); color: white; border: none; border-radius: 14px; font-weight: 700; padding: 16px; display: flex; align-items: center; justify-content: center; gap: 10px; cursor: pointer; }
+
+        #scanner-overlay { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: #000; z-index: 9999; }
+    </style>
+</head>
+<body>
+
+    <div class="top-header">
+        <div style="display:flex; align-items:center; gap:10px;">
+            <div id="gps-dot" class="dot"></div>
+            <span style="font-weight:800; font-size:0.8rem;">GPS: LIVE</span>
+        </div>
+        <div style="display:flex; gap:15px; align-items:center;">
+            <button onclick="toggleDrawer()" style="border:none; background:none; color:var(--accent); font-weight:800; display:flex; align-items:center; gap:5px;">
+                <i data-lucide="package"></i> LIST
+            </button>
+            <button onclick="window.location.href='index.php'" style="border:none; background:none; color:var(--danger); display:flex; align-items:center; cursor:pointer; padding:0;">
+                <i data-lucide="log-out"></i>
+            </button>
+        </div>
+    </div>
+
+    <div class="status-panel">
+        <div class="badge bg-con">🚧 Construction</div>
+        <div class="badge bg-closed">⛔ Closed Road</div>
+        <div class="badge bg-work">⚠️ Rail/Work</div>
+    </div>
+
+    <button class="recenter-btn" onclick="recenterMap()"><i data-lucide="locate-fixed"></i></button>
+
+    <div id="map"></div>
+
+    <div id="drawer">
+        <div class="drawer-handle" onclick="toggleDrawer()"></div>
+        <h3 style="margin:0 0 15px 0;">Delivery Sequence</h3>
+        <div id="parcel-list"></div>
+    </div>
+
+    <div id="scanner-overlay">
+        <div id="reader" style="width:100%; height:80vh;"></div>
+        <button onclick="stopScanner()" style="background:var(--danger); color:white; border:none; width:90%; padding:15px; border-radius:12px; margin: 20px auto; display:block; font-weight:bold;">CANCEL SCAN</button>
+    </div>
+
+    <div class="sticky-footer">
+        <button class="btn-scan" onclick="startScanner()"><i data-lucide="camera"></i> SCAN NEW QR</button>
+    </div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/leaflet-routing-machine@latest/dist/leaflet-routing-machine.js"></script>
+
+    <script>
+        var map = L.map('map', {zoomControl: false}).setView([14.59, 120.98], 15);
+        L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png').addTo(map);
+
+        var riderMarker = L.circleMarker([0, 0], { radius: 10, fillColor: "#0ea5e9", color: "#fff", weight: 3, fillOpacity: 1, pane: 'markerPane' }).addTo(map);
+        var currentPos = null, lastScanPos = null, destinationPoints = [], routingControl = null;
+        var roadIssueLayer = L.layerGroup().addTo(map);
+
+        function scanRoadIssues(force = false) {
+            if(!currentPos) return;
+            
+            if (!force && lastScanPos && currentPos.distanceTo(lastScanPos) < 100) return;
+            
+            lastScanPos = currentPos;
+            const radius = 4000;
+            
+            const query = `[out:json][timeout:30];(
+                way(around:${radius},${currentPos.lat},${currentPos.lng})["highway"="construction"];
+                way(around:${radius},${currentPos.lat},${currentPos.lng})["railway"="construction"];
+                way(around:${radius},${currentPos.lat},${currentPos.lng})["access"="no"];
+                way(around:${radius},${currentPos.lat},${currentPos.lng})["hazard"="roadworks"];
+            );out geom;`;
+
+            fetch("https://overpass-api.de/api/interpreter?data=" + encodeURIComponent(query))
+            .then(res => res.json())
+            .then(data => {
+                roadIssueLayer.clearLayers();
+                data.elements.forEach(el => {
+                    const coords = el.geometry.map(p => [p.lat, p.lon]);
+                    let color = '#ef4444';
+                    let label = "Under Construction";
+
+                    if (el.tags.access === 'no') { color = '#000000'; label = "ROAD CLOSED"; }
+                    else if (el.tags.railway === 'construction') { color = '#f59e0b'; label = "Rail Construction"; }
+
+                    L.polyline(coords, { color: color, weight: 10, dashArray: '15, 15', opacity: 0.9 }).addTo(roadIssueLayer).bindTooltip(label);
+                });
+            }).catch(e => console.error("OSM error", e));
+        }
+
+        if ("geolocation" in navigator) {
+            navigator.geolocation.watchPosition((pos) => {
+                const isFirstLock = !currentPos;
+                currentPos = L.latLng(pos.coords.latitude, pos.coords.longitude);
+                riderMarker.setLatLng(currentPos);
+                document.getElementById('gps-dot').className = 'dot active';
+                
+                if(isFirstLock) scanRoadIssues(true);
+                else scanRoadIssues(false);
+
+                if (destinationPoints.length > 0) refreshLiveRoute();
+            }, null, { enableHighAccuracy: true });
+        }
+
+        function recenterMap() { if(currentPos) map.flyTo(currentPos, 17); }
+
+        function refreshLiveRoute() {
+            if (routingControl) map.removeControl(routingControl);
+            if (destinationPoints.length === 0 || !currentPos) return;
+            routingControl = L.Routing.control({
+                waypoints: [currentPos, ...destinationPoints.map(d => d.latLng)],
+                show: false,
+                fitSelectedRoutes: false,
+                createMarker: (i, wp) => {
+                    if (i === 0) return null;
+                    return L.marker(wp.latLng).bindTooltip("Stop " + destinationPoints[i-1].qrIdx, {permanent:true, className:'stop-badge'});
+                },
+                lineOptions: { styles: [{ color: '#0ea5e9', weight: 6, opacity: 0.6 }] }
+            }).addTo(map);
+        }
+
+        const html5QrCode = new Html5Qrcode("reader");
+        function startScanner() {
+            document.getElementById('scanner-overlay').style.display = 'block';
+            html5QrCode.start({ facingMode: "environment" }, { fps: 10, qrbox: 250 }, (text) => {
+                const parsedPoints = text.split('|').map((p, i) => ({
+                    latLng: L.latLng(...p.split(',').map(parseFloat)),
+                    qrIdx: i + 1
+                }));
+                autoSaveScannedData(parsedPoints);
+                stopScanner();
+            });
+        }
+
+        function autoSaveScannedData(points) {
+            const payload = points.map(d => ({ loc: `${d.latLng.lat},${d.latLng.lng}`, idx: d.qrIdx }));
+            fetch('manage_pins.php?action=save', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ data: payload })
+            })
+            .then(res => res.json())
+            .then(data => {
+                if(data.status === 'success') {
+                    destinationPoints = points;
+                    refreshLiveRoute();
+                    loadPins();
+                }
+            });
+        }
+
+        function stopScanner() { html5QrCode.stop(); document.getElementById('scanner-overlay').style.display = 'none'; }
+        function toggleDrawer() {
+            const drawer = document.getElementById('drawer');
+            drawer.style.bottom = drawer.style.bottom === '0px' ? '-100%' : '0px';
+            if(drawer.style.bottom === '0px') loadPins();
+        }
+
+        function loadPins() {
+            fetch('manage_pins.php?action=list').then(res => res.json()).then(data => {
+                const container = document.getElementById('parcel-list');
+                container.innerHTML = data.length ? '' : '<p style="text-align:center; padding:20px; color:#64748b;">No active stops.</p>';
+                destinationPoints = data.map(item => {
+                    const coords = item.PinLoc.split(',');
+                    const qrNum = item.date_pined.split('|')[0].replace('Stop ', '').trim();
+                    return { latLng: L.latLng(parseFloat(coords[0]), parseFloat(coords[1])), qrIdx: qrNum };
+                });
+                refreshLiveRoute();
+                data.forEach((item) => {
+                    const label = item.date_pined.split('|')[0];
+                    container.innerHTML += `
+                        <div class="parcel-item">
+                            <div style="display:flex; flex-direction:column;">
+                                <span class="seq-badge">${label}</span>
+                                <span style="font-size:11px; font-weight:bold;">${item.PinLoc}</span>
+                            </div>
+                            <button onclick="delPin(${item.ID})" style="background:var(--success); color:white; border:none; border-radius:8px; padding:8px 12px; font-weight:bold;">Delivered</button>
+                        </div>`;
+                });
+                lucide.createIcons();
+            });
+        }
+
+        function delPin(id) { if(confirm("Mark as delivered?")) fetch('manage_pins.php?action=delete&id=' + id).then(() => loadPins()); }
+
+        loadPins();
+        lucide.createIcons();
+    </script>
+</body>
+</html>
+
+
+Pin management
+<?php
+session_start();
+header('Content-Type: application/json');
+// 1. LIST
+if (isset($_GET['action']) && $_GET['action'] == 'list') {
+    $result = $conn->query("SELECT ID, PinLoc, date_pined FROM riderpinloc WHERE Rider_ID_Number = '$rider_id' ORDER BY ID ASC");
+    $rows = [];
+    while($row = $result->fetch_assoc()) { $rows[] = $row; }
+    echo json_encode($rows);
+} 
+
+// 2. DELETE
+if (isset($_GET['action']) && $_GET['action'] == 'delete') {
+    $id = $conn->real_escape_string($_GET['id']);
+    $conn->query("DELETE FROM riderpinloc WHERE ID = '$id' AND Rider_ID_Number = '$rider_id'");
+    echo json_encode(['status' => 'success']);
+}
+// 3. SAVE
+if (isset($_GET['action']) && $_GET['action'] == 'save') {
+    $input = json_decode(file_get_contents('php://input'), true);
+    if (!empty($input['data'])) {
+        $date_now = date("M d, Y h:i A");
+        foreach ($input['data'] as $item) {
+            $meta = "Stop " . $item['idx'] . " | " . $date_now;
+            $stmt = $conn->prepare("INSERT INTO riderpinloc (PinLoc, Rider_ID_Number, date_pined) VALUES (?, ?, ?)");
+            $stmt->bind_param("sss", $item['loc'], $rider_id, $meta);
+            $stmt->execute();
+        }
+        echo json_encode(['status' => 'success']);
+    }
+}
+$conn->close();
+?>
+
